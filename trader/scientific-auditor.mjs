@@ -8,6 +8,32 @@ const pct = n => `${round(n*100, 2)} %`;
 const norm = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
 const contains = (s, regex) => regex.test(norm(s));
 const evidence = (code, severity, claim, why, facts) => ({code,severity,claim,why,facts});
+// Règles lexicales volontairement étroites : ne pas confondre « SMA sous le prix »
+// et « prix sous le SMA ». Une relation non reconnue est laissée en revue humaine.
+function inverseClaims(text, facts){
+  const t=norm(text).replace(/[’']/g,"'").replace(/\s+/g,' ');
+  // Relation lue avec l'ordre sujet > opérateur > objet.
+  const smaFirst = /\bsma\s*20\b(?:\s+\w+){0,5}\s+(?:en\s+dessous|au-dessous|inferieur|plus\s+bas)(?:\s+\w+){0,5}\s+(?:du\s+)?(?:prix|cours|cloture)/;
+  const priceFirst = /\b(?:prix|cours|cloture)(?:\s+\w+){0,5}\s+(?:au-dessus|superieur|plus\s+haut)(?:\s+\w+){0,5}\s+(?:du\s+)?sma\s*20\b/;
+  const smaAbove = /\bsma\s*20\b(?:\s+\w+){0,5}\s+(?:au-dessus|superieur|plus\s+haut)(?:\s+\w+){0,5}\s+(?:du\s+)?(?:prix|cours|cloture)/;
+  const priceBelow = /\b(?:prix|cours|cloture)(?:\s+\w+){0,5}\s+(?:en\s+dessous|au-dessous|inferieur|plus\s+bas)(?:\s+\w+){0,5}\s+(?:du\s+)?sma\s*20\b/;
+  const out=[];
+  if(facts.sma20>facts.close && (smaFirst.test(t)||priceFirst.test(t))){
+    out.push(['SMA_RELATION_INVERTED','Le SMA20 est au-dessus du cours, et non en dessous.']);
+  }
+  if(facts.sma20<facts.close && (smaAbove.test(t)||priceBelow.test(t))){
+    out.push(['SMA_RELATION_INVERTED','Le SMA20 est en dessous du cours, et non au-dessus.']);
+  }
+  // Volume « faible » interprété uniquement comme comparaison à la moyenne 20 séances.
+  // Les descriptions de liquidité ou de contexte sectoriel ne sont pas classées ici.
+  if(facts.volumeRatio20!==null && facts.volumeRatio20>=1.2 && /\bvolumes?\s+(?:sont\s+|est\s+)?(?:tres\s+)?faibles?\b/.test(t)){
+    out.push(['VOLUME_LEVEL_INVERTED','Le volume de cette séance dépasse la moyenne des 20 dernières séances.']);
+  }
+  if(facts.volumeRatio20!==null && facts.volumeRatio20<=0.8 && /\bvolumes?\s+(?:sont\s+|est\s+)?(?:tres\s+)?(?:eleves?|forts?|importants?)\b/.test(t)){
+    out.push(['VOLUME_LEVEL_INVERTED','Le volume de cette séance est inférieur à sa moyenne sur 20 séances.']);
+  }
+  return out;
+}
 
 /** Examine des assertions explicites. Une absence de drapeau ne certifie PAS un raisonnement. */
 export function auditResearch(record) {
@@ -41,6 +67,9 @@ export function auditResearch(record) {
     const lines = text.split(/\n|(?<=[.!?])\s+/).filter(Boolean);
     for(const line of lines){
       const t = norm(line);
+      for(const [code,why] of inverseClaims(line,facts)){
+        reports.push({agent,...evidence(code,'error',line,why,facts)});
+      }
       const smaMention = /\bsma\s*20\b|\bmoyenne mobile\b/.test(t);
       const above = /\b(superieur|au-dessus|plus haut)\b/.test(t);
       const below = /\b(inferieur|en-dessous|plus bas)\b/.test(t);
@@ -69,7 +98,7 @@ export function auditResearch(record) {
     reports.push({agent:'SYSTEM',...evidence('MARKET_NOT_VALIDATED','warning','source.quality.status','Les données sont provisoires : aucune conclusion certifiée ou score de performance.',facts)});
   }
   return {
-    schemaVersion:1,auditVersion:'1.1.0',kind:'deterministic-research-audit',researchId:record.id,
+    schemaVersion:1,auditVersion:'1.2.0',kind:'deterministic-research-audit',researchId:record.id,
     researchDigest:digest(record),referenceDate:record.referenceDate,symbol:record.source.symbol,
     facts,findings:reports,
     summary:{errors:reports.filter(x=>x.severity==='error').length,warnings:reports.filter(x=>x.severity==='warning').length,
@@ -82,7 +111,7 @@ export async function auditResearchFile(file, {outDir='data/trader/audits'}={}){
   const record=JSON.parse(await readFile(file,'utf8'));
   const audit=auditResearch(record);
   await mkdir(outDir,{recursive:true,mode:0o700});
-  const output=path.join(outDir,`${record.source.symbol}-${record.id}-${audit.researchDigest.slice(0,12)}-audit-v1_1.json`);
+  const output=path.join(outDir,`${record.source.symbol}-${record.id}-${audit.researchDigest.slice(0,12)}-audit-v1_2.json`);
   const fh=await open(output,'wx',0o600);
   try{await fh.writeFile(JSON.stringify(audit,null,2)+'\n');}finally{await fh.close();}
   return {audit,file:output};

@@ -31,6 +31,6 @@ test('audit versionné séparément sans écraser les audits historiques',async(
   const f=path.join(dir,'r.json');
   await writeFile(f,JSON.stringify(example()));
   const {file,audit}=await auditResearchFile(f,{outDir:path.join(dir,'audit')});
-  assert.ok(file.endsWith('-audit-v1_1.json'));
-  assert.equal(audit.auditVersion,'1.1.0');
+  assert.ok(file.endsWith('-audit-v1_2.json'));
+  assert.equal(audit.auditVersion,'1.2.0');
 });
