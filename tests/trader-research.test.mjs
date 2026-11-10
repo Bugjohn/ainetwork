@@ -1,0 +1,20 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,stat} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {assessSnapshot,marketMetrics} from '../trader/quality-gate.mjs';
+import {runResearch,inference} from '../trader/agent-research.mjs';
+const snapshot=()=>({schemaVersion:1,provider:'yahoo-chart',sourceUrl:'https://example.org',symbol:'NVDA',currency:'USD',interval:'1d',rawSha256:'abc',adjustments:'unverified',completeness:'not_guaranteed',collectedAt:'2026-11-10T21:00:00Z',requestedRange:{from:'2026-09-01',to:'2026-11-10'},bars:Array.from({length:35},(_,i)=>{const date=new Date(Date.UTC(2026,9,1+i)).toISOString().slice(0,10);return {date,open:100+i,high:102+i,low:99+i,close:101+i,volume:100000+i*100};})});
+const now=()=>new Date('2026-11-10T22:00:00Z');
+test('statut provisoire tant que les ajustements et la complétude sont inconnus',()=>{const r=assessSnapshot(snapshot(),{asOf:now()});assert.equal(r.status,'PROVISIONAL');assert.equal(r.warnings.length>=2,true);});
+test('refuse cours incohérents',()=>{const s=snapshot();s.bars[1].low=200;assert.equal(assessSnapshot(s,{asOf:now()}).status,'REJECTED');});
+test('calcule une moyenne déterministe et les rendements sans LLM',()=>{const m=marketMetrics(snapshot());assert.equal(m.close,135);assert.ok(m.sma20>0);assert.ok(m.return5Sessions>0);});
+test('ANALYST et SKEPTIC produisent un journal immuable provisoire',async()=>{
+ const outDir=await mkdtemp(path.join(os.tmpdir(),'ainetwork-j13-'));let calls=0;
+ const infer=async({messages})=>{calls++;assert.equal(messages.length,2);return calls===1?{parsed:{direction:'neutral',expectedReturnPct:0,confidence:0.4,thesis:'La tendance récente est positive mais incertaine.',risks:'Ajustements inconnus et données sans calendrier officiel.'},trace:{model:'fake'}}:{parsed:{verdict:'challenge',reasoning:'La hausse récente ne suffit pas pour établir une prévision robuste.',alternativeHypothesis:'Le prix pourrait revenir vers la moyenne mobile.',objections:['Ajustements inconnus']},trace:{model:'fake'}};};
+ const {file,record}=await runResearch({snapshot:snapshot(),infer,now,outDir});assert.equal(calls,2);assert.equal(record.status,'PROVISIONAL');assert.equal(record.evaluation.status,'PENDING');assert.equal(record.horizonTradingSessions,5);assert.equal(JSON.parse(await readFile(file,'utf8')).id,record.id);assert.ok((await stat(file)).size>500);
+});
+test('interdit l utilisation de données futures',async()=>{const s=snapshot();s.bars.at(-1).date='2026-11-11';await assert.rejects(runResearch({snapshot:s,now,infer:async()=>{throw new Error('ne doit pas appeler Ollama')}}),/future/);});
+test('refuse une réponse analyste incorrecte sans enregistrer',async()=>{const outDir=await mkdtemp(path.join(os.tmpdir(),'ainetwork-j13-'));await assert.rejects(runResearch({snapshot:snapshot(),now,outDir,infer:async()=>({parsed:{direction:'buy-now'},trace:{}})}),/ANALYST/);});
+test('refuse Ollama distant',async()=>{await assert.rejects(inference({endpoint:'https://llm.example.net',model:'qwen3:4b',messages:[]}),/local/);});
